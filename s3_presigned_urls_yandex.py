@@ -11,6 +11,7 @@ import logging
 import sys
 import os
 import json
+import mimetypes
 from pathlib import Path
 from typing import Dict, Optional, Tuple, List, Any
 from botocore.exceptions import ClientError, NoCredentialsError
@@ -146,6 +147,44 @@ class YandexS3PresignedURLManager:
             logger.error(f"Неожиданная ошибка при создании POST URL: {e}")
             return None
 
+    def create_presigned_put_url(
+            self,
+            bucket_name: str,
+            object_name: str,
+            expiration: int = 3600,
+            content_type: Optional[str] = None,
+            acl: Optional[str] = None
+    ) -> Optional[str]:
+        """
+        Создает подписанный URL для загрузки через PUT (единая ссылка).
+        """
+        try:
+            params = {
+                'Bucket': bucket_name,
+                'Key': object_name
+            }
+            if content_type:
+                params['ContentType'] = content_type
+            if acl:
+                params['ACL'] = acl
+
+            url = self.s3_client.generate_presigned_url(
+                'put_object',
+                Params=params,
+                ExpiresIn=expiration
+            )
+
+            logger.info(f"Создан PUT URL для {bucket_name}/{object_name}, "
+                        f"срок: {expiration} сек")
+            return url
+
+        except ClientError as e:
+            logger.error(f"Ошибка при создании PUT URL: {e}")
+            return None
+        except Exception as e:
+            logger.error(f"Неожиданная ошибка при создании PUT URL: {e}")
+            return None
+
     def upload_file_via_presigned_post(
             self,
             presigned_data: Dict,
@@ -183,7 +222,6 @@ class YandexS3PresignedURLManager:
                 final_content_type = content_type
                 if not final_content_type:
                     # Пробуем определить по расширению
-                    import mimetypes
                     final_content_type, _ = mimetypes.guess_type(file_path)
                     if not final_content_type:
                         final_content_type = 'application/octet-stream'
@@ -239,6 +277,69 @@ class YandexS3PresignedURLManager:
             return False, error_msg
         except Exception as e:
             error_msg = f"Ошибка при загрузке файла: {e}"
+            logger.error(error_msg)
+            return False, error_msg
+
+    def upload_file_via_presigned_put(
+            self,
+            presigned_url: str,
+            file_path: str,
+            content_type: Optional[str] = None,
+            acl: Optional[str] = None
+    ) -> Tuple[bool, str]:
+        """
+        Загружает файл через подписанный PUT URL.
+        """
+        try:
+            # Проверка файла
+            if not os.path.exists(file_path):
+                return False, f"Файл не найден: {file_path}"
+
+            file_size = os.path.getsize(file_path)
+            logger.info(f"Загрузка файла через PUT: {file_path} ({file_size} bytes)")
+
+            # Определяем заголовки
+            headers = {}
+            if content_type:
+                headers['Content-Type'] = content_type
+            else:
+                final_content_type, _ = mimetypes.guess_type(file_path)
+                if final_content_type:
+                    headers['Content-Type'] = final_content_type
+                else:
+                    headers['Content-Type'] = 'application/octet-stream'
+
+            # Если ACL был указан при генерации ссылки, его нужно передать в заголовке
+            if acl:
+                headers['x-amz-acl'] = acl
+
+            # Чтение и отправка файла
+            with open(file_path, 'rb') as data:
+                response = requests.put(
+                    presigned_url,
+                    data=data,
+                    headers=headers,
+                    timeout=60
+                )
+
+            # Анализ ответа
+            if response.status_code in [200, 201, 204]:
+                success_msg = f"Файл успешно загружен (PUT). Статус: {response.status_code}"
+                logger.info(success_msg)
+                return True, success_msg
+            else:
+                error_msg = f"Ошибка загрузки (PUT). Статус: {response.status_code}"
+                if response.text:
+                    error_msg += f"\nОтвет сервера: {response.text}"
+                logger.error(error_msg)
+                return False, error_msg
+
+        except requests.exceptions.Timeout:
+            error_msg = "Таймаут при загрузке файла (PUT)"
+            logger.error(error_msg)
+            return False, error_msg
+        except Exception as e:
+            error_msg = f"Ошибка при загрузке файла (PUT): {e}"
             logger.error(error_msg)
             return False, error_msg
 
@@ -369,6 +470,9 @@ def main():
                         help='Ключ объекта (путь в бакете)')
 
     # Дополнительные аргументы
+    parser.add_argument('--method', default='put',
+                        choices=['put', 'post'],
+                        help='Метод загрузки: put (единая ссылка) или post (форма). По умолчанию: put')
     parser.add_argument('--file',
                         help='Путь к локальному файлу (для загрузки)')
     parser.add_argument('--max-size', type=int, default=10,
@@ -417,78 +521,116 @@ def main():
 
         # Выполнение действия
         if args.action == 'generate':
-            print("\n" + "=" * 60)
-            print("СОЗДАНИЕ ПОДПИСАННОГО URL ДЛЯ YANDEX CLOUD")
-            print("=" * 60)
+            if args.method == 'post':
+                print("\n" + "=" * 60)
+                print("СОЗДАНИЕ ПОДПИСАННОГО URL ДЛЯ YANDEX CLOUD (POST)")
+                print("=" * 60)
 
-            presigned_data = manager.create_presigned_post_url(
-                bucket_name=args.bucket,
-                object_name=args.key,
-                expiration=args.expiration,
-                max_size_mb=args.max_size,
-                content_type=args.content_type,
-                acl=args.acl
-            )
+                presigned_data = manager.create_presigned_post_url(
+                    bucket_name=args.bucket,
+                    object_name=args.key,
+                    expiration=args.expiration,
+                    max_size_mb=args.max_size,
+                    content_type=args.content_type,
+                    acl=args.acl
+                )
 
-            if presigned_data:
-                print(f"\n✅ URL создан успешно!")
-                print(f"\n📦 Бакет: {presigned_data.get('bucket', args.bucket)}")
-                print(f"📁 Объект: {presigned_data.get('object', args.key)}")
-                print(f"⏱  Действителен: {args.expiration} секунд")
-                print(f"📏 Макс. размер: {args.max_size} MB")
+                if presigned_data:
+                    print(f"\n✅ URL создан успешно!")
+                    print(f"\n📦 Бакет: {presigned_data.get('bucket', args.bucket)}")
+                    print(f"📁 Объект: {presigned_data.get('object', args.key)}")
+                    print(f"⏱  Действителен: {args.expiration} секунд")
+                    print(f"📏 Макс. размер: {args.max_size} MB")
 
-                print(f"\n🌐 URL для загрузки:")
-                print(f"  {presigned_data['url']}")
+                    print(f"\n🌐 URL для загрузки:")
+                    print(f"  {presigned_data['url']}")
 
-                print(f"\n📋 ОБЯЗАТЕЛЬНЫЕ ПОЛЯ ДЛЯ ФОРМЫ:")
-                for key, value in presigned_data['fields'].items():
-                    print(f"  • {key}: {value}")
+                    print(f"\n📋 ОБЯЗАТЕЛЬНЫЕ ПОЛЯ ДЛЯ ФОРМЫ:")
+                    for key, value in presigned_data['fields'].items():
+                        print(f"  • {key}: {value}")
 
-                print(f"\n📝 ПРИМЕР HTML ФОРМЫ:")
-                print(f"""<form action="{presigned_data['url']}" method="post" enctype="multipart/form-data">""")
-                for key, value in presigned_data['fields'].items():
-                    print(f'  <input type="hidden" name="{key}" value="{value}">')
-                print(f'  <input type="file" name="file" required>')
-                print(f'  <button type="submit">Загрузить файл</button>')
-                print(f'</form>')
+                    print(f"\n📝 ПРИМЕР HTML ФОРМЫ:")
+                    print(f"""<form action="{presigned_data['url']}" method="post" enctype="multipart/form-data">""")
+                    for key, value in presigned_data['fields'].items():
+                        print(f'  <input type="hidden" name="{key}" value="{value}">')
+                    print(f'  <input type="file" name="file" required>')
+                    print(f'  <button type="submit">Загрузить файл</button>')
+                    print(f'</form>')
 
-                print(f"\n⚡ Пример curl команды:")
-                curl_fields = " ".join([f"-F '{k}={v}'" for k, v in presigned_data['fields'].items()])
-                print(f"curl -X POST {curl_fields} -F 'file=@yourfile.ext' {presigned_data['url']}")
+                    print(f"\n⚡ Пример curl команды:")
+                    curl_fields = " ".join([f"-F '{k}={v}'" for k, v in presigned_data['fields'].items()])
+                    print(f"curl -X POST {curl_fields} -F 'file=@yourfile.ext' {presigned_data['url']}")
+                else:
+                    print("\n❌ Ошибка: не удалось создать подписанный URL")
+                    sys.exit(1)
             else:
-                print("\n❌ Ошибка: не удалось создать подписанный URL")
-                sys.exit(1)
+                # Метод PUT (по умолчанию) - выводим только ссылку
+                url = manager.create_presigned_put_url(
+                    bucket_name=args.bucket,
+                    object_name=args.key,
+                    expiration=args.expiration,
+                    content_type=args.content_type,
+                    acl=args.acl
+                )
+                if url:
+                    print(url)
+                else:
+                    print("\n❌ Ошибка: не удалось создать подписанный URL")
+                    sys.exit(1)
 
         elif args.action == 'upload':
             if not args.file:
                 print("❌ Ошибка: для загрузки требуется указать --file")
                 sys.exit(1)
 
-            print(f"\n📤 ЗАГРУЗКА ФАЙЛА В YANDEX CLOUD")
+            print(f"\n📤 ЗАГРУЗКА ФАЙЛА В YANDEX CLOUD ({args.method.upper()})")
             print(f"Файл: {args.file}")
             print(f"Цель: {args.bucket}/{args.key}")
 
-            # Создаем URL
-            presigned_data = manager.create_presigned_post_url(
-                bucket_name=args.bucket,
-                object_name=args.key,
-                expiration=args.expiration,
-                max_size_mb=args.max_size,
-                content_type=args.content_type,
-                acl=args.acl
-            )
+            if args.method == 'post':
+                # Создаем URL
+                presigned_data = manager.create_presigned_post_url(
+                    bucket_name=args.bucket,
+                    object_name=args.key,
+                    expiration=args.expiration,
+                    max_size_mb=args.max_size,
+                    content_type=args.content_type,
+                    acl=args.acl
+                )
 
-            if not presigned_data:
-                print("❌ Ошибка: не удалось создать подписанный URL")
-                sys.exit(1)
+                if not presigned_data:
+                    print("❌ Ошибка: не удалось создать подписанный URL")
+                    sys.exit(1)
 
-            # Загружаем файл
-            print(f"\n⏳ Загрузка...")
-            success, message = manager.upload_file_via_presigned_post(
-                presigned_data=presigned_data,
-                file_path=args.file,
-                content_type=args.content_type
-            )
+                # Загружаем файл
+                print(f"\n⏳ Загрузка...")
+                success, message = manager.upload_file_via_presigned_post(
+                    presigned_data=presigned_data,
+                    file_path=args.file,
+                    content_type=args.content_type
+                )
+            else:
+                # Создаем PUT URL
+                url = manager.create_presigned_put_url(
+                    bucket_name=args.bucket,
+                    object_name=args.key,
+                    expiration=args.expiration,
+                    content_type=args.content_type,
+                    acl=args.acl
+                )
+
+                if not url:
+                    print("❌ Ошибка: не удалось создать подписанный URL")
+                    sys.exit(1)
+
+                # Загружаем файл
+                print(f"\n⏳ Загрузка...")
+                success, message = manager.upload_file_via_presigned_put(
+                    presigned_url=url,
+                    file_path=args.file,
+                    content_type=args.content_type,
+                    acl=args.acl
+                )
 
             if success:
                 print(f"\n✅ {message}")

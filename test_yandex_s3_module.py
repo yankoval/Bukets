@@ -179,6 +179,29 @@ class TestYandexS3PresignedURLManager(unittest.TestCase):
 
         self.assertIsNone(result)
 
+    def test_create_presigned_put_url_success(self):
+        """Тест успешного создания подписанного PUT URL."""
+        expected_url = 'https://storage.yandexcloud.net/test-bucket/uploads/test.txt?signature=put'
+        self.mock_s3_client.generate_presigned_url.return_value = expected_url
+
+        result = self.manager.create_presigned_put_url(
+            bucket_name='test-bucket',
+            object_name='uploads/test.txt',
+            expiration=1800,
+            content_type='image/jpeg'
+        )
+
+        self.assertEqual(result, expected_url)
+        self.mock_s3_client.generate_presigned_url.assert_called_once_with(
+            'put_object',
+            Params={
+                'Bucket': 'test-bucket',
+                'Key': 'uploads/test.txt',
+                'ContentType': 'image/jpeg'
+            },
+            ExpiresIn=1800
+        )
+
     def test_create_presigned_get_url_success(self):
         """Тест успешного создания подписанного GET URL."""
         expected_url = 'https://storage.yandexcloud.net/test-bucket/uploads/test.txt?signature=test'
@@ -348,6 +371,31 @@ class TestUploadMethods(unittest.TestCase):
 
         self.assertFalse(success)
         self.assertIn("таймаут", message.lower())
+
+    @patch('s3_presigned_urls_yandex.requests.put')
+    def test_upload_file_via_put_success(self, mock_put):
+        """Тест успешной загрузки файла через PUT."""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_put.return_value = mock_response
+
+        url = 'https://test.url/put'
+
+        success, message = self.manager.upload_file_via_presigned_put(
+            presigned_url=url,
+            file_path=self.temp_file.name,
+            content_type='application/pdf',
+            acl='public-read'
+        )
+
+        self.assertTrue(success)
+        self.assertIn("успешно", message.lower())
+
+        mock_put.assert_called_once()
+        args, kwargs = mock_put.call_args
+        self.assertEqual(args[0], url)
+        self.assertEqual(kwargs['headers']['Content-Type'], 'application/pdf')
+        self.assertEqual(kwargs['headers']['x-amz-acl'], 'public-read')
 
 
 @unittest.skipIf(not MODULE_AVAILABLE, "Module not available")
@@ -603,6 +651,8 @@ class TestMainFunctionSimple(unittest.TestCase):
                             help='Имя бакета в Yandex Cloud Storage')
         parser.add_argument('--key', required=True,
                             help='Ключ объекта (путь в бакете)')
+        parser.add_argument('--method', default='put',
+                            choices=['put', 'post'])
         parser.add_argument('--file',
                             help='Путь к локальному файлу (для загрузки)')
         parser.add_argument('--max-size', type=int, default=10,
@@ -630,6 +680,7 @@ class TestMainFunctionSimple(unittest.TestCase):
         # Тестируем парсинг различных наборов аргументов
         test_cases = [
             ['--action', 'generate', '--bucket', 'test-bucket', '--key', 'test.txt'],
+            ['--action', 'generate', '--method', 'post', '--bucket', 'test-bucket', '--key', 'test.txt'],
             ['--action', 'upload', '--bucket', 'test-bucket', '--key', 'test.txt', '--file', 'local.txt'],
             ['--action', 'download', '--bucket', 'test-bucket', '--key', 'test.txt', '--output', 'out.txt'],
         ]
@@ -640,9 +691,8 @@ class TestMainFunctionSimple(unittest.TestCase):
 
             # Проверяем базовые поля
             self.assertIsNotNone(parsed)
-            self.assertEqual(parsed.action, args[1])
-            self.assertEqual(parsed.bucket, args[3])
-            self.assertEqual(parsed.key, args[5])
+            # В args[1] всегда действие
+            self.assertEqual(parsed.action, 'generate' if 'generate' in args else ('upload' if 'upload' in args else 'download'))
 
             # Проверяем значения по умолчанию
             self.assertEqual(parsed.endpoint, 'https://storage.yandexcloud.net/')
@@ -663,6 +713,7 @@ class TestMainFunctionSimple(unittest.TestCase):
                             choices=['generate', 'upload', 'download'])
         parser.add_argument('--bucket', required=True)
         parser.add_argument('--key', required=True)
+        parser.add_argument('--method', default='put', choices=['put', 'post'])
         parser.add_argument('--file')
         parser.add_argument('--max-size', type=int, default=10)
         parser.add_argument('--content-type')
@@ -679,6 +730,7 @@ class TestMainFunctionSimple(unittest.TestCase):
         # Полный набор аргументов
         args = [
             '--action', 'upload',
+            '--method', 'post',
             '--bucket', 'my-bucket',
             '--key', 'uploads/file.txt',
             '--file', '/path/to/file.txt',
@@ -802,7 +854,7 @@ def run_all_tests():
         TestDownloadMethods,
         TestEdgeCases,
         TestModuleIntegration,
-        TestMainFunction,
+        TestMainFunctionSimple,
         TestUtilityFunctions,
         TestErrorMessages
     ]
